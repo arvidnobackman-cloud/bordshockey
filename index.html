@@ -1,0 +1,404 @@
+<!DOCTYPE html>
+<html lang="sv">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<meta name="apple-mobile-web-app-title" content="Bordshockey">
+<meta name="theme-color" content="#0b1530">
+<title>Bordshockey</title>
+<link rel="manifest" href="manifest.json">
+<link rel="apple-touch-icon" href="ikon-180.png">
+<link rel="icon" href="ikon-192.png">
+<style>
+  html, body { margin: 0; height: 100%; background: #0b1530; overflow: hidden;
+    -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+  canvas { display: block; touch-action: none; }
+</style>
+</head>
+<body>
+<canvas id="bord"></canvas>
+<script>
+'use strict';
+// Bordshockey – två spelare på samma mobil, eller mot datorn.
+// Blå spelar längst ner, röd längst upp. Först till 7 mål vinner!
+
+const MÅL_FÖR_VINST = 7;
+const c = document.getElementById('bord');
+const p = c.getContext('2d');
+
+// ===== Storlek =====
+// Bordet är alltid stående. På en bred skärm hamnar det i mitten.
+let W, H, OX, mR, pR, målB;
+function storlek() {
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const gammalW = W, gammalH = H;
+  H = window.innerHeight;
+  W = Math.min(window.innerWidth, H * 0.62);
+  OX = (window.innerWidth - W) / 2;
+  c.width = window.innerWidth * dpr; c.height = H * dpr;
+  c.style.width = window.innerWidth + 'px'; c.style.height = H + 'px';
+  p.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const m = Math.min(W, H * 0.6);
+  mR = m * 0.085; pR = m * 0.055; målB = W * 0.38;
+  if (gammalW) for (const o of [blå, röd, puck]) { o.x *= W / gammalW; o.y *= H / gammalH; }
+}
+
+// ===== Saker på bordet =====
+const blå = { x: 0, y: 0, vx: 0, vy: 0, mx: 0, my: 0, färg: '#4ea8ff', poäng: 0, pekare: null };
+const röd = { x: 0, y: 0, vx: 0, vy: 0, mx: 0, my: 0, färg: '#ff5d73', poäng: 0, pekare: null };
+const puck = { x: 0, y: 0, vx: 0, vy: 0 };
+
+let läge = 'meny';          // 'meny', 'spel', 'mål', 'slut'
+let datorn = 0;             // 0 = två spelare, annars datorns fart (1 lätt, 2 medel, 3 svår)
+let målTid = 0, senastMål = null, stillTid = 0;
+const ankare = { x: 0, y: 0 };
+let knappar = [];
+
+function ställUpp(vemSläppte) {
+  blå.x = blå.mx = W / 2; blå.y = blå.my = H - mR * 2.2;
+  röd.x = röd.mx = W / 2; röd.y = röd.my = mR * 2.2;
+  puck.x = W / 2; puck.vx = puck.vy = 0;
+  // Pucken läggs på sidan hos den som släppte in målet
+  puck.y = vemSläppte === röd ? H * 0.3 : vemSläppte === blå ? H * 0.7 : H / 2;
+}
+function nyMatch(dator) {
+  datorn = dator;
+  blå.poäng = röd.poäng = 0;
+  ställUpp(null);
+  läge = 'spel';
+}
+
+// ===== Ljud =====
+let ljudCtx = null;
+function ljud(frek, tid, typ = 'sine', vol = 0.25) {
+  if (!ljudCtx) return;
+  const o = ljudCtx.createOscillator(), g = ljudCtx.createGain(), t = ljudCtx.currentTime;
+  o.type = typ; o.frequency.setValueAtTime(frek, t);
+  o.frequency.exponentialRampToValueAtTime(Math.max(40, frek * 0.5), t + tid);
+  g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.001, t + tid);
+  o.connect(g); g.connect(ljudCtx.destination); o.start(t); o.stop(t + tid);
+}
+function målLjud() { [523, 659, 784, 1047].forEach((f, i) => setTimeout(() => ljud(f, 0.25, 'square', 0.12), i * 90)); }
+function vibrera(ms) { try { navigator.vibrate && navigator.vibrate(ms); } catch (e) {} }
+
+// ===== Fysik =====
+const STEG = 1 / 120;
+function tick(dt) {
+  if (läge === 'mål') {
+    målTid -= dt;
+    if (målTid <= 0) {
+      if (blå.poäng >= MÅL_FÖR_VINST || röd.poäng >= MÅL_FÖR_VINST) läge = 'slut';
+      else { ställUpp(senastMål); läge = 'spel'; }
+    }
+    return;
+  }
+  if (läge !== 'spel') return;
+  if (datorn) datorTänker(dt);
+  flyttaKlubba(blå, H / 2 + mR, H - mR, dt);
+  flyttaKlubba(röd, mR, H / 2 - mR, dt);
+
+  // Pucken rör sig, i två små steg så att den inte åker igenom något
+  const maxFart = H * 2.4;
+  for (let i = 0; i < 2; i++) {
+    puck.x += puck.vx * dt / 2; puck.y += puck.vy * dt / 2;
+    krock(blå); krock(röd);
+    väggar();
+    if (läge !== 'spel') return;
+    viktUndan(blå, H / 2 + mR, H - mR); viktUndan(röd, mR, H / 2 - mR);
+  }
+  // Har pucken fastnat (nästan inte flyttat sig på en stund)? Då får den en knuff in mot mitten
+  if (Math.hypot(puck.x - ankare.x, puck.y - ankare.y) > pR * 1.5) { ankare.x = puck.x; ankare.y = puck.y; stillTid = 0; }
+  else stillTid += dt;
+  const zon = pR + mR * 1.2, nära = (mR + pR) * 1.3;
+  const klämd = puck.x < zon || puck.x > W - zon || puck.y < zon || puck.y > H - zon ||
+    Math.hypot(puck.x - blå.x, puck.y - blå.y) < nära || Math.hypot(puck.x - röd.x, puck.y - röd.y) < nära;
+  if (stillTid > 1.5 && klämd) {
+    let mx = W / 2 - puck.x, my = H / 2 + (puck.y < H / 2 ? -1 : 1) * H * 0.15 - puck.y, l = Math.hypot(mx, my) || 1;
+    mx /= l; my /= l;
+    // Står en klubba i vägen? Knuffa då pucken förbi den i stället
+    const k = Math.hypot(blå.x - puck.x, blå.y - puck.y) < Math.hypot(röd.x - puck.x, röd.y - puck.y) ? blå : röd;
+    let kx = k.x - puck.x, ky = k.y - puck.y; const kl = Math.hypot(kx, ky) || 1; kx /= kl; ky /= kl;
+    if (kl < (mR + pR) * 2 && mx * kx + my * ky > 0.3) {
+      const s = (-ky) * mx + kx * my > 0 ? 1 : -1;   // välj den sida som pekar mest mot mitten
+      mx = -ky * s; my = kx * s;
+    }
+    puck.vx = mx * H * 0.4; puck.vy = my * H * 0.4;
+    stillTid = 0;
+  }
+  const fart = Math.hypot(puck.vx, puck.vy);
+  if (fart > maxFart) { puck.vx *= maxFart / fart; puck.vy *= maxFart / fart; }
+  const friktion = Math.exp(-0.35 * dt);
+  puck.vx *= friktion; puck.vy *= friktion;
+}
+
+// Klubban åker mot fingret, men aldrig över mittlinjen eller utanför bordet
+function flyttaKlubba(k, minY, maxY, dt) {
+  const mx = Math.max(mR, Math.min(W - mR, k.mx));
+  const my = Math.max(minY, Math.min(maxY, k.my));
+  const nyX = k.x + (mx - k.x) * 0.6, nyY = k.y + (my - k.y) * 0.6;
+  k.vx = (nyX - k.x) / dt; k.vy = (nyY - k.y) / dt;
+  k.x = nyX; k.y = nyY;
+}
+
+function krock(k) {
+  const dx = puck.x - k.x, dy = puck.y - k.y, d = Math.hypot(dx, dy), min = mR + pR;
+  if (d >= min || d === 0) return;
+  const nx = dx / d, ny = dy / d;
+  puck.x = k.x + nx * min; puck.y = k.y + ny * min;   // knuffa ut pucken
+  // Kläms pucken mot en vägg? Då får klubban ge sig, och pucken tappar fart
+  const iMål = Math.abs(puck.x - W / 2) < målB / 2 - pR * 0.3;
+  if (puck.x < pR || puck.x > W - pR || (!iMål && (puck.y < pR || puck.y > H - pR))) {
+    puck.x = Math.max(pR, Math.min(W - pR, puck.x));
+    if (!iMål) puck.y = Math.max(pR, Math.min(H - pR, puck.y));
+    const minY = k === blå ? H / 2 + mR : mR, maxY = k === blå ? H - mR : H / 2 - mR;
+    k.x = Math.max(mR, Math.min(W - mR, puck.x - nx * min));
+    k.y = Math.max(minY, Math.min(maxY, puck.y - ny * min));
+    puck.vx *= 0.3; puck.vy *= 0.3;
+    return;
+  }
+  const kf = Math.hypot(k.vx, k.vy), kmax = H * 2.2, sk = kf > kmax ? kmax / kf : 1;
+  const rvx = puck.vx - k.vx * sk, rvy = puck.vy - k.vy * sk;
+  const mot = rvx * nx + rvy * ny;
+  if (mot < 0) {
+    puck.vx -= 1.9 * mot * nx; puck.vy -= 1.9 * mot * ny;
+    const styrka = Math.min(1, -mot / (H * 1.5));
+    ljud(300 + styrka * 400, 0.08, 'triangle', 0.15 + styrka * 0.25);
+    if (styrka > 0.4) vibrera(15);
+  }
+}
+
+// Om pucken sitter fast mot en vägg får klubban flytta sig i stället
+function viktUndan(k, minY, maxY) {
+  const dx = puck.x - k.x, dy = puck.y - k.y, d = Math.hypot(dx, dy), min = mR + pR;
+  if (d >= min || d === 0) return;
+  k.x = Math.max(mR, Math.min(W - mR, puck.x - dx / d * min));
+  k.y = Math.max(minY, Math.min(maxY, puck.y - dy / d * min));
+}
+
+function väggar() {
+  // Sidorna
+  if (puck.x < pR) { puck.x = pR; puck.vx = Math.abs(puck.vx) * 0.9; ljud(180, 0.05, 'sine', 0.12); }
+  if (puck.x > W - pR) { puck.x = W - pR; puck.vx = -Math.abs(puck.vx) * 0.9; ljud(180, 0.05, 'sine', 0.12); }
+  const iMålet = Math.abs(puck.x - W / 2) < målB / 2 - pR * 0.3;
+  // Uppe: röds mål
+  if (puck.y < pR) {
+    if (iMålet) { if (puck.y < -pR) mål(blå); }
+    else { puck.y = pR; puck.vy = Math.abs(puck.vy) * 0.9; ljud(180, 0.05, 'sine', 0.12); }
+  }
+  // Nere: blås mål
+  if (puck.y > H - pR) {
+    if (iMålet) { if (puck.y > H + pR) mål(röd); }
+    else { puck.y = H - pR; puck.vy = -Math.abs(puck.vy) * 0.9; ljud(180, 0.05, 'sine', 0.12); }
+  }
+}
+
+function mål(vem) {
+  vem.poäng++;
+  senastMål = vem === blå ? röd : blå;   // den som släppte in får pucken
+  läge = 'mål'; målTid = 1.4;
+  målLjud(); vibrera([60, 40, 60]);
+}
+
+// ===== Datorspelaren (röd) =====
+let sikte = null;
+function datorTänker(dt) {
+  const fart = [0, H * 0.9, H * 1.5, H * 2.3][datorn];
+  const hemY = mR * 2.2;
+  let mx, my;
+  if (puck.y < H / 2 + pR) {
+    // Siktet: en slumpad punkt i blås mål, ibland via en studs i sidan
+    if (sikte === null) {
+      sikte = W / 2 + (Math.random() - 0.5) * målB * 0.8;
+      if (Math.random() < 0.35) sikte = Math.random() < 0.5 ? -sikte : 2 * W - sikte;
+    }
+    let dx = sikte - puck.x, dy = H - puck.y; const l = Math.hypot(dx, dy); dx /= l; dy /= l;
+    const avst = mR + pR;
+    const startX = puck.x - dx * (avst + 10), startY = puck.y - dy * (avst + 10);
+    const framför = (röd.x - puck.x) * dx + (röd.y - puck.y) * dy > -pR;
+    const pfart = Math.hypot(puck.vx, puck.vy);
+    if (startY < mR && pfart > H * 0.15) {
+      // Pucken far runt vid bakväggen – backa undan och vänta tills den kommer ut
+      mx = puck.x < W / 2 ? W * 0.75 : W * 0.25; my = H * 0.3;
+    } else if (startY < mR) {
+      // Pucken ligger still vid bakväggen – slå den åt sidan, in mot mitten
+      const s = puck.x < W / 2 ? 1 : -1, sx = puck.x - s * (avst + 10);
+      if (Math.abs(röd.x - sx) > mR * 0.5 || Math.abs(röd.y - puck.y) > mR * 0.5) {
+        mx = sx; my = röd.y < puck.y + mR ? puck.y : puck.y + avst + 10;   // gå dit från sidan
+        if (Math.abs(röd.x - sx) > mR) my = puck.y + avst + 10;
+      } else { mx = puck.x + s * mR; my = puck.y; }
+    } else if (framför) {
+      // Klubban är på fel sida om pucken – åk runt den
+      const sida = (röd.x - puck.x) * dy - (röd.y - puck.y) * dx > 0 ? 1 : -1;
+      mx = puck.x + dy * sida * (avst + 12) - dx * avst;
+      my = puck.y - dx * sida * (avst + 12) - dy * avst;
+    } else if (Math.hypot(röd.x - startX, röd.y - startY) > mR * 0.6) {
+      mx = startX; my = startY;           // ställ dig bakom pucken
+    } else {
+      mx = puck.x + dx * mR; my = puck.y + dy * mR;   // SKJUT!
+    }
+  } else {
+    // Försvar: stå framför eget mål och följ pucken lite i sidled
+    sikte = null;
+    mx = W / 2 + (puck.x - W / 2) * 0.45; my = hemY;
+  }
+  // Datorn kan inte flytta sig hur snabbt som helst
+  const dx = mx - röd.mx, dy = my - röd.my, l = Math.hypot(dx, dy), max = fart * dt * 1.6;
+  if (l > max) { röd.mx += dx / l * max; röd.my += dy / l * max; } else { röd.mx = mx; röd.my = my; }
+}
+
+// ===== Fingrar och mus =====
+function läsPunkt(e) { return { x: e.clientX - OX, y: e.clientY }; }
+function vemsSida(y) { return y > H / 2 ? blå : (datorn ? null : röd); }
+
+c.addEventListener('pointerdown', e => {
+  if (!ljudCtx) { try { ljudCtx = new (window.AudioContext || window.webkitAudioContext)(); } catch (err) {} }
+  const { x, y } = läsPunkt(e);
+  if (läge === 'meny' || läge === 'slut' || (läge !== 'meny' && x > W - 44 && Math.abs(y - H / 2) < 30)) {
+    for (const k of knappar) if (x > k.x && x < k.x + k.w && y > k.y && y < k.y + k.h) { ljud(600, 0.08, 'square', 0.1); k.gör(); return; }
+    if (läge === 'meny' || läge === 'slut') return;
+  }
+  const k = vemsSida(y);
+  if (!k) return;
+  k.pekare = e.pointerId; k.mx = x; k.my = y;
+});
+c.addEventListener('pointermove', e => {
+  const { x, y } = läsPunkt(e);
+  let k = [blå, röd].find(k => k.pekare === e.pointerId);
+  if (!k && e.pointerType === 'mouse') k = vemsSida(y);   // på datorn räcker det att flytta musen
+  if (k) { k.mx = x; k.my = y; }
+});
+function släpp(e) { for (const k of [blå, röd]) if (k.pekare === e.pointerId) k.pekare = null; }
+c.addEventListener('pointerup', släpp);
+c.addEventListener('pointercancel', släpp);
+
+// ===== Rita =====
+function rundRekt(x, y, w, h, r) { p.beginPath(); p.roundRect ? p.roundRect(x, y, w, h, r) : p.rect(x, y, w, h); }
+
+function ritaBord() {
+  p.fillStyle = '#0b1530'; p.fillRect(-OX, 0, window.innerWidth, H);
+  const g = p.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#16325c'); g.addColorStop(0.5, '#1f4a80'); g.addColorStop(1, '#16325c');
+  p.fillStyle = g; rundRekt(0, 0, W, H, 18); p.fill();
+  // Linjer
+  p.strokeStyle = 'rgba(255,255,255,.55)'; p.lineWidth = 4;
+  p.beginPath(); p.moveTo(0, H / 2); p.lineTo(W, H / 2); p.stroke();
+  p.beginPath(); p.arc(W / 2, H / 2, W * 0.16, 0, Math.PI * 2); p.stroke();
+  p.lineWidth = 3;
+  p.strokeStyle = 'rgba(255,93,115,.5)'; p.beginPath(); p.arc(W / 2, 0, målB * 0.62, 0, Math.PI); p.stroke();
+  p.strokeStyle = 'rgba(78,168,255,.5)'; p.beginPath(); p.arc(W / 2, H, målB * 0.62, Math.PI, Math.PI * 2); p.stroke();
+  // Kanter och mål
+  p.strokeStyle = '#cfd8ea'; p.lineWidth = 8; rundRekt(0, 0, W, H, 18); p.stroke();
+  p.fillStyle = '#05080f';
+  p.fillRect(W / 2 - målB / 2, -4, målB, 10);
+  p.fillRect(W / 2 - målB / 2, H - 6, målB, 10);
+  p.fillStyle = '#ff5d73'; p.fillRect(W / 2 - målB / 2 - 6, 0, 6, 10); p.fillRect(W / 2 + målB / 2, 0, 6, 10);
+  p.fillStyle = '#4ea8ff'; p.fillRect(W / 2 - målB / 2 - 6, H - 10, 6, 10); p.fillRect(W / 2 + målB / 2, H - 10, 6, 10);
+}
+
+function ritaPoäng() {
+  p.font = `bold ${Math.round(W * 0.12)}px system-ui, sans-serif`;
+  p.textAlign = 'center'; p.textBaseline = 'middle';
+  p.fillStyle = 'rgba(78,168,255,.85)'; p.fillText(blå.poäng, W * 0.12, H / 2 + W * 0.09);
+  p.save(); p.translate(W * 0.12, H / 2 - W * 0.09); p.rotate(Math.PI);
+  p.fillStyle = 'rgba(255,93,115,.85)'; p.fillText(röd.poäng, 0, 0); p.restore();
+  // Paus-knapp
+  p.fillStyle = 'rgba(255,255,255,.18)'; p.beginPath(); p.arc(W - 24, H / 2, 18, 0, Math.PI * 2); p.fill();
+  p.fillStyle = '#fff'; p.fillRect(W - 30, H / 2 - 7, 4, 14); p.fillRect(W - 22, H / 2 - 7, 4, 14);
+  knappar = [{ x: W - 44, y: H / 2 - 30, w: 44, h: 60, gör: () => { läge = 'meny'; } }];
+}
+
+function ritaKlubba(k) {
+  p.fillStyle = 'rgba(0,0,0,.3)'; p.beginPath(); p.arc(k.x + 4, k.y + 6, mR, 0, Math.PI * 2); p.fill();
+  p.fillStyle = k.färg; p.beginPath(); p.arc(k.x, k.y, mR, 0, Math.PI * 2); p.fill();
+  p.fillStyle = 'rgba(0,0,0,.2)'; p.beginPath(); p.arc(k.x, k.y, mR * 0.7, 0, Math.PI * 2); p.fill();
+  p.fillStyle = k.färg; p.beginPath(); p.arc(k.x, k.y, mR * 0.45, 0, Math.PI * 2); p.fill();
+  p.fillStyle = 'rgba(255,255,255,.6)'; p.beginPath(); p.arc(k.x - mR * 0.12, k.y - mR * 0.12, mR * 0.18, 0, Math.PI * 2); p.fill();
+}
+
+function ritaPuck() {
+  p.fillStyle = 'rgba(0,0,0,.3)'; p.beginPath(); p.arc(puck.x + 3, puck.y + 4, pR, 0, Math.PI * 2); p.fill();
+  p.fillStyle = '#ffd23f'; p.beginPath(); p.arc(puck.x, puck.y, pR, 0, Math.PI * 2); p.fill();
+  p.strokeStyle = '#c99a00'; p.lineWidth = 3; p.beginPath(); p.arc(puck.x, puck.y, pR * 0.6, 0, Math.PI * 2); p.stroke();
+}
+
+// Text som syns rättvänd för båda spelarna
+function dubbelText(text, färg, storlek) {
+  p.font = `900 ${storlek}px system-ui, sans-serif`; p.textAlign = 'center'; p.textBaseline = 'middle';
+  p.fillStyle = färg;
+  p.fillText(text, W / 2, H * 0.68);
+  if (!datorn) { p.save(); p.translate(W / 2, H * 0.32); p.rotate(Math.PI); p.fillText(text, 0, 0); p.restore(); }
+}
+
+function knapp(text, y, färg, gör) {
+  const w = W * 0.72, h = Math.min(64, H * 0.08), x = (W - w) / 2;
+  p.fillStyle = färg; rundRekt(x, y, w, h, 16); p.fill();
+  p.fillStyle = '#fff'; p.font = `bold ${Math.round(h * 0.38)}px system-ui, sans-serif`;
+  p.textAlign = 'center'; p.textBaseline = 'middle'; p.fillText(text, W / 2, y + h / 2 + 1);
+  knappar.push({ x, y, w, h, gör });
+  return y + h + 14;
+}
+
+function ritaMeny() {
+  p.fillStyle = 'rgba(5,10,25,.82)'; p.fillRect(0, 0, W, H);
+  p.fillStyle = '#fff'; p.textAlign = 'center'; p.textBaseline = 'middle';
+  p.font = `900 ${Math.round(W * 0.115)}px system-ui, sans-serif`;
+  p.fillText('BORDSHOCKEY', W / 2, H * 0.2);
+  p.font = `${Math.round(W * 0.1)}px system-ui, sans-serif`; p.fillText('🏒', W / 2, H * 0.29);
+  knappar = [];
+  let y = H * 0.38;
+  y = knapp('👥  2 spelare', y, '#7b5cff', () => nyMatch(0));
+  p.fillStyle = '#c4c9e0'; p.font = `bold ${Math.round(W * 0.045)}px system-ui, sans-serif`;
+  p.fillText('Mot datorn 🤖', W / 2, y + 16); y += 40;
+  y = knapp('Lätt', y, '#2e9e5b', () => nyMatch(1));
+  y = knapp('Medel', y, '#d98a00', () => nyMatch(2));
+  y = knapp('Svår', y, '#d9354f', () => nyMatch(3));
+  p.fillStyle = '#8f96b8'; p.font = `${Math.round(W * 0.036)}px system-ui, sans-serif`;
+  p.fillText(`Först till ${MÅL_FÖR_VINST} mål vinner!`, W / 2, y + 20);
+}
+
+function ritaSlut() {
+  p.fillStyle = 'rgba(5,10,25,.75)'; p.fillRect(0, 0, W, H);
+  const vinnare = blå.poäng > röd.poäng ? blå : röd;
+  const text = datorn ? (vinnare === blå ? 'DU VANN! 🏆' : 'DATORN VANN 🤖') : (vinnare === blå ? 'BLÅ VANN! 🏆' : 'RÖD VANN! 🏆');
+  p.font = `900 ${Math.round(W * 0.1)}px system-ui, sans-serif`; p.textAlign = 'center'; p.textBaseline = 'middle';
+  p.fillStyle = vinnare.färg; p.fillText(text, W / 2, H * 0.36);
+  p.fillStyle = '#fff'; p.font = `bold ${Math.round(W * 0.08)}px system-ui, sans-serif`;
+  p.fillText(`${blå.poäng} – ${röd.poäng}`, W / 2, H * 0.44);
+  knappar = [];
+  let y = H * 0.54;
+  y = knapp('🔄  Spela igen', y, '#2e9e5b', () => nyMatch(datorn));
+  knapp('🏠  Meny', y, '#555c80', () => { läge = 'meny'; });
+}
+
+function rita() {
+  p.save(); p.translate(OX, 0);
+  ritaBord();
+  if (läge !== 'meny') ritaPoäng();
+  ritaKlubba(röd); ritaKlubba(blå);
+  if (läge !== 'mål') ritaPuck();
+  if (läge === 'mål') dubbelText('MÅL! 🎉', senastMål === röd ? blå.färg : röd.färg, Math.round(W * 0.16));
+  if (läge === 'meny') ritaMeny();
+  if (läge === 'slut') ritaSlut();
+  p.restore();
+}
+
+// ===== Spel-loopen =====
+let förra = performance.now(), över = 0;
+function loop(nu) {
+  över += Math.min(0.1, (nu - förra) / 1000); förra = nu;
+  while (över >= STEG) { tick(STEG); över -= STEG; }
+  rita();
+  requestAnimationFrame(loop);
+}
+
+window.addEventListener('resize', storlek);
+storlek();
+ställUpp(null);
+requestAnimationFrame(loop);
+if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js');
+</script>
+</body>
+</html>
